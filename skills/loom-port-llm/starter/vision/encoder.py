@@ -134,7 +134,7 @@ def build(c):
             norm("v", "v", "T*NH", D, "rms")
             for buf in ("q", "k"):
                 rk = p.k(G.rope("gemma_halves", D, NH, E, 0, order)); p.launch(rk, [S("T")], [S("T"), S("gw"), B(buf)])
-            ak = p.k(G.attention(D, NH, E, 0, 0, 0, scale)); p.launch(ak, [S("T")], [S("T"), S("gw"), B("q"), B("k"), B("v"), B("o")])
+            ak = p.k(G.attention_full(D, NH, E, 0, 0, 0, scale)); p.launch(ak, [S("T")], [S("T"), S("gw"), B("q"), B("k"), B("v"), B("o")])
             lin("o", E, E, b + "attn_out.weight", "a", "T", clamp_pref=b + "attn_out")
             norm("a", "a", "T", E, "rmsw", b + "attn_post_norm.weight"); add("h", "a", "T", E)
             norm("h", "x", "T", E, "rmsw", b + "ln2.weight")
@@ -149,14 +149,14 @@ def build(c):
                 lin("x", E, 3 * E, b + "attn_qkv.weight", "q", "T", bias=b + "attn_qkv.bias")
                 for off in (0, E):
                     rk = p.k(G.rope("qwen_vision", D, NH, 3 * E, off, order)); p.launch(rk, [S("T")], [S("T"), S("gw"), B("q")])
-                ak = p.k(G.attention(D, NH, 3 * E, 0, E, 2 * E, scale)); p.launch(ak, [S("T")], [S("T"), S("gw"), B("q"), B("q"), B("q"), B("o")])
+                ak = p.k(G.attention_full(D, NH, 3 * E, 0, E, 2 * E, scale)); p.launch(ak, [S("T")], [S("T"), S("gw"), B("q"), B("q"), B("q"), B("o")])
             else:
                 for nm, buf in (("attn_q", "q"), ("attn_k", "k"), ("attn_v", "v")):
                     lin("x", E, E, b + nm + ".weight", buf, "T", bias=b + nm + ".bias")
                 for buf in ("q", "k"):
                     rk = p.k(G.rope("qwen_vision" if fam in QWEN_VL else "normal_halves", D, NH, E, 0, order)); p.launch(rk, [S("T")], [S("T"), S("gw"), B(buf)])
                 glob = "window" not in c or (i + 1) % c["wa_pattern"] == 0 or (fam == "muse-glimmer" and i == c["layers"] - 1)
-                ak = p.k(G.attention(D, NH, E, 0, 0, 0, scale, window=0 if glob else c["window"], order=order))
+                ak = p.k(G.attention_full(D, NH, E, 0, 0, 0, scale) if glob else G.attention(D, NH, E, 0, 0, 0, scale, window=c["window"], order=order))
                 p.launch(ak, [S("T")], [S("T"), S("gw"), B("q"), B("k"), B("v"), B("o")])
             lin("o", E, E, b + "attn_out.weight", "a", "T", bias=b + "attn_out.bias"); add("h", "a", "T", E)
             norm("h", "x", "T", E, *nmode(b + "ln2"))

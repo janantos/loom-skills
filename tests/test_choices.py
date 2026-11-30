@@ -150,7 +150,9 @@ class Resolution(unittest.TestCase):
                 self.assertEqual(r["choices"]["decode.attn.kv_once.d256"]["from"], "arch/llm/moe/qwen35moe")
         for other, draft in ((moe35(drafter=None), None), (moe35(arch="qwen35", moe=None), "dflash"), (cfg(), "dflash"),
                              (cfg(arch="qwen3moe", moe={"experts": 8}), "dflash"), (cfg(vision={"mmproj": "x"}), None)):
-            self.assertEqual(resolve.resolve(other, ("rdna3", "rdna4"), KB, draft=draft)["env"], {}, other["arch"])
+            # the vision config gets only facet/vision's rule (vision.attn.kernel), never the D7 key
+            want = {"VISION_ATTN": "x3pv"} if other.get("vision") else {}
+            self.assertEqual(resolve.resolve(other, ("rdna3", "rdna4"), KB, draft=draft)["env"], want, other["arch"])
 
     def test_no_scope_sets_anything_by_default_means_no_exports(self):
         """Every program is as before: nothing is exported for any model shape, with the real knowledge base as of this change."""

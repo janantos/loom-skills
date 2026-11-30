@@ -7,7 +7,8 @@ projector families and **how to add one**: the loom-kb vision node (`kb.py route
 |---|---|
 | `add_vision.py` | picks and downloads the repo's mmproj, writes `cfg["vision"]` (+ `cfg["mrope"]` for Qwen-VL) |
 | `encoder.py` | `config(mmproj)` (family constants from GGUF metadata) and `build()`: the encoder as an ordered list of kernel launches per family |
-| `gen_vision.py` | encoder kernels: norms, GEMM (the starter's WMMA GEMM + F16/BF16/F32 weights), patch embedding, positions, 2-D RoPE, attention (full/windowed), merges, Pillow-compatible resize |
+| `gen_vision.py` | encoder kernels: norms, GEMM (the starter's WMMA GEMM + F16/BF16/F32 weights), patch embedding, positions, 2-D RoPE, attention (full/windowed; `attention_full` picks the kernel of a full layer by choice `vision.attn.kernel`), merges, Pillow-compatible resize |
+| `attn_wmma.py` | full attention on WMMA (64 queries x 1 head per workgroup, K / V^T tiles in workgroup memory, online softmax; f16 or the f32-class `x3pv` high + low split); `lds_bytes` says which variant fits |
 | `gen_component.py` | `vision_encode` command program (one stage per processed size) and the `text_image_*_v1` component programs |
 | `gen_chat_vision.py` | control-program code: size rule per family, image markers in chat content, marker-aware `prepare_input` |
 | `build_vision.py` | patches the control/storage programs, writes the component files and the card entries; M-RoPE control code |

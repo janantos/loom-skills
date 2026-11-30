@@ -946,6 +946,20 @@ def attention(D, NH, S, OQ, OK, OV, scale, window=0, order="raster"):
 ''', D=D, E=D * NH))
     return name, "\n".join(L).replace("vector<32xf32>", f"vector<{VW}xf32>")
 
+import attn_wmma as _aw                               # noqa: E402
+
+def attention_full(D, NH, S, OQ, OK, OV, scale):
+    """Full (unwindowed) attention, by choice vision.attn.kernel (env VISION_ATTN): "scalar" = attention() above (legacy);
+    "f16" / "x3pv" = attn_wmma.attention_wmma, the tiled WMMA kernel (+ its gfx12 twin). A variant whose workgroup memory
+    exceeds attn_wmma.LDS_LIMIT steps down: x3pv -> f16 -> scalar. Same launch arguments in every case."""
+    want = _os.environ.get("VISION_ATTN", "scalar")
+    assert want in ("scalar",) + _aw.PRECISIONS, f"VISION_ATTN={want!r}: scalar, f16 or x3pv"
+    for p in _aw.PRECISIONS[_aw.PRECISIONS.index(want)::-1] if want != "scalar" else ():
+        if _aw.lds_bytes(D, p) <= _aw.LDS_LIMIT:
+            name, src = _aw.attention_wmma(D, NH, S, OQ, OK, OV, scale, precision=p, maxrows=MAXROWS)
+            return name, _rdna4.with_twins(src)
+    return attention(D, NH, S, OQ, OK, OV, scale)
+
 # ---- merges ----
 def avgpool(E, k, scale):
     """gemma4v: raster [gh, gw, E] -> [(gh/k)*(gw/k), E], mean over k x k, times scale."""

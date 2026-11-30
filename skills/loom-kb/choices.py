@@ -772,6 +772,15 @@ CHOICE("feature.logits_export", "bool", True, "LLM_LOGITS", kernels=["g_logits_e
        doc="The package carries the opt-in logits readback (g_logits_export, a card-config-guarded tail of @llm_advance, a guarded larger "
            "outputs allocation). Off by default at load (card config llm.logits); False drops the code from the package.")
 
+CHOICE("vision.attn.kernel", "str", "scalar", "VISION_ATTN", kernels=["v_attn_*", "v_attn_wmma_*"], rows=[], from_pr="vision-attn-wmma",
+       generator_defaults=("scalar",),
+       doc="Full (unwindowed) attention of the image encoder (vision/gen_vision.attention_full; windowed layers keep gen_vision.attention). "
+           "scalar = one 32-lane workgroup per (query, head) in scalar f32 (today; time grows with the square of the patch count: "
+           "Qwen3.8-27B, 1437x1372 image, ~65 s on Strix Halo). f16 / x3pv = vision/attn_wmma.py, 64 queries x 1 head per workgroup on WMMA "
+           "with K / V^T tiles in workgroup memory and an online softmax (+ the gfx12 twin): f16 rounds Q, K, P, V to f16 (~1e-2 on sharp "
+           "logits); x3pv splits each into f16 high + low parts (3 WMMAs per product, 1e-4 vs NumPy f32). A variant over 64 KiB of workgroup "
+           "memory steps down (x3pv fits head_dim <= 80, f16 <= 96). Changes image prefill only (no card row).")
+
 # ======================================================================================================================
 # Not choices: everything else the generators and their tools read from the environment
 # ======================================================================================================================

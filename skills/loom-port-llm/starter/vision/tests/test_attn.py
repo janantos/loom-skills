@@ -38,6 +38,19 @@ for D, NH, S, offs, scale, win, gh, gw in [(64, 12, 768, (0, 0, 0), 1.0, 0, 7, 9
     c = V.Case(f"t_{nm}", d); tn = c.lit(n); g = c.lit(gw); qa = c.arr(q)
     ka, va = (c.arr(k), c.arr(v)) if sep else (qa, qa); o = c.out((n, E))
     c.launch(nm, [tn], [tn, g, qa, ka, va, o]); c.expect(o, ref, 1e-4, 1e-3); cases.append(c)
+# full attention on WMMA (attn_wmma.py, choice vision.attn.kernel): fused (Qwen3-VL / Qwen3.8: D 72) and separate q/k/v (D 64), token counts
+# that leave partial query and key tiles; f16 rounds Q, K, P, V (~1e-2), x3pv splits each into f16 high + low parts (f32 class: 1e-4)
+import attn_wmma as AW
+for prec, tol in (("f16", (1e-2, 2e-2)), ("x3pv", (1e-4, 1e-4))):
+    for D, NH, S, offs, n in ((72, 16, 3456, (0, 1152, 2304), 37), (72, 16, 3456, (0, 1152, 2304), 300), (64, 16, 1024, (0, 0, 0), 100)):
+        sep = offs == (0, 0, 0); scale = D ** -0.5; nm, s = AW.attention_wmma(D, NH, S, *offs, scale, precision=prec)
+        if s not in src: src.append(s)
+        if sep: q, k, v = ((rng.standard_normal((n, S)) * 1.5).astype(np.float32) for _ in range(3))
+        else: q = k = v = (rng.standard_normal((n, S)) * 1.5).astype(np.float32)
+        ref = np.concatenate([attn_ref(q[:, offs[0] + h * D: offs[0] + (h + 1) * D], k[:, offs[1] + h * D: offs[1] + (h + 1) * D], v[:, offs[2] + h * D: offs[2] + (h + 1) * D], scale) for h in range(NH)], 1)
+        c = V.Case(f"t_{nm}_{n}", d); tn = c.lit(n); g = c.lit(1); qa = c.arr(q)
+        ka, va = (c.arr(k), c.arr(v)) if sep else (qa, qa); o = c.out((n, D * NH))
+        c.launch(nm, [tn], [tn, g, qa, ka, va, o]); c.expect(o, ref, *tol); cases.append(c)
 E = 128; nm, s = G.avgpool(E, 3, math.sqrt(E)); src.append(s); gh, gw = 6, 9; x = rng.standard_normal((gh * gw, E)).astype(np.float32)
 ref = x.reshape(2, 3, 3, 3, E).mean((1, 3)).reshape(-1, E) * math.sqrt(E)
 c = V.Case(f"t_{nm}", d); on = c.lit(6); g = c.lit(gw); tn = c.lit(gh * gw); y = c.out((6, E)); c.launch(nm, [on], [on, g, tn, c.arr(x), y]); c.expect(y, ref, 1e-4, 1e-4); cases.append(c)

@@ -69,7 +69,9 @@ class ModelNodes(unittest.TestCase):
         self.assertEqual(resolve.device_execution(CFG, STRIX, kb, slug=SLUG), {})
         self.assertEqual(resolve.device_execution(CFG, "rdna4", kb, slug=SLUG), {})   # the rule names the device, not the family
         r = resolve.resolve(CFG, ("rdna3", "rdna4"), kb, slug=SLUG)   # a dual-target build: no exec key, nothing exported
-        self.assertEqual((r["choices"], r["env"]), ({}, {}))
+        base = resolve.resolve(CFG, ("rdna3", "rdna4"), self.kb({}), slug=SLUG)   # the real nodes' own rules (facet/vision)
+        self.assertFalse([k for k in r["choices"] if k.startswith("exec.")])
+        self.assertEqual((r["choices"], r["env"]), (base["choices"], base["env"]))
         self.assertEqual(resolve.effective(CFG, ("rdna3", "rdna4"), kb, slug=SLUG)["all"]["exec.prefill_capacity"]["value"], None)
 
     def test_precedence_model_above_family_and_facet_below_the_package_override(self):

@@ -6,7 +6,14 @@
   ]
  },
  "owner": "kb",
- "choices": [],
+ "choices": [
+  {
+   "set": {
+    "vision.attn.kernel": "x3pv"
+   },
+   "evidence": "Strix Halo gfx1151, loom-serve 0.3.0 (PR vision-attn-wmma): Qwen3.8-27B (qwen3vl_merger, head_dim 72, 27 layers) image prefill 1993 tokens ~70 s -> 10.2 s, 826 tokens 10.5 -> 3.5 s; Inkling-2-Mini (inkling2v, head_dim 64, 23 layers) 1283 tokens 87 -> 2.2 s. Kernel vs NumPy 1e-4 (head_dim 64/72, fused and separate q/k/v, partial tiles); whole Qwen3.8 encoder vs ref_vit row-cos min 0.99998 (scalar 0.99997). Greedy replies diverge from the scalar kernel's no earlier than a 1-ulp nudge of the scalar kernel's scale moves them (near-ties). gfx12 twin compiles (no spills), not run; other projector families not measured."
+  }
+ ],
  "also": [
   "arch/vision/porting.md"
  ]
