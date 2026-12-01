@@ -10,6 +10,7 @@ hand-work when the projector family has an encoder plan in `starter/vision/`:
 | `qwen2.5vl_merger` | Qwen2.5-VL | the same Qwen-VL path, from the projector's tensors and metadata: separate q/k/v, RMSNorm, no position grid, gated SiLU FFN (`clip.use_silu`), window attention (8x8 patches, full every `n_wa_pattern`-th layer) | M-RoPE as above, with the text model's non-interleaved sections (`qwen2vl`) |
 | `muse-glimmer` | Muse-Glimmer-30B | 50 x 1536 ViT, pre/post LayerNorm, 2-D RoPE (1-indexed, adjacent pairs), 32x32-window attention in 3 of 4 layers, pixel shuffle, 3-layer erf-GELU adapter | rows go through the model's embedding RMSNorm like token rows |
 | `granite4_vision` | Granite Vision 5.0 4B | llava-next anyres: an overview tile + a grid of 384-px tiles (`image_grid_pinpoints`, PAD_CEIL canvas, unpadded grid + a newline row per grid row); 27 x 1152 SigLIP per tile (no RoPE, no pre/post norm); one WindowQFormer block per `feature_layer` (2x2 mean or strided pick by `spatial_offsets`, 4x4 query windows over 8x8 key windows, self + cross attention, erf FFN, eps 1e-12), each in its slice of the row | no begin marker, "\n" after the rows; token rows x `embedding_scale`, image rows unscaled; slice k is added to image rows before layer il where `granite.deepstack_mapping[il] = k` (`deepstack_map`, `g_deepstack`) |
+| `gemma3` | TranslateGemma 12B (Gemma 3 4B-27B projectors) | one fixed 896 x 896 image, letterboxed (PAD_CEIL, bilinear, black pad: llama.cpp mtmd_image_preprocessor_fixed_size); 27 x 1152 SigLIP (learned positions, no RoPE, post_ln); 4x4 average pool, RMSNorm x mm.soft_emb_norm, mm.input_projection stored [E, out] (`matmul_kn`) | `<start_of_image>` / `<end_of_image>`; image rows unscaled; the 256 rows of an image attend to each other in both directions (`vision.non_causal`: `g_token_vis` + the flash kernels' `%vis`) |
 
 What happens (all generated, nothing per model):
 - `port.sh` stage **2b** (`vision/add_vision.py`) picks the projector (F16 > BF16 > F32 > Q8_0), writes
@@ -113,8 +114,10 @@ chat request ──► control.loom (text)                       image component
 5. **Plan**: a family branch in `encoder.build()` (and `config()` for its constants), then
    `python vision/test_encoder.py MMPROJ H W` (whole encoder on the real weights vs the reference).
 6. **Text side**: `add_vision.MARKERS[family]`; positions (normal, or M-RoPE: `MROPE_FAMILIES`); raw-row
-   scaling rules in `gen_llm.py` (`FEATURE_PICK`, `EMBED_PRE`). Not supported yet: bidirectional
-   attention over image tokens (llama.cpp `use_non_causal`: Gemma 3, Gemma 4 above E4B), several images
+   scaling rules in `gen_llm.py` (`FEATURE_PICK`, `EMBED_PRE`). Bidirectional attention over image
+   rows (llama.cpp `use_non_causal`): cfg `vision.non_causal` (`add_vision.NON_CAUSAL`, Gemma 3), for head_dim <= 256 prefill
+   (`gen_flash2.py`: the softmax mask, the masked P V^T path and the dead-block test all take `%vis`); an image the host cuts at a
+   prefill-chunk boundary is bidirectional within each chunk only. Not supported yet: several images
    in one encoder run, video, audio.
 7. **Gate**: `gates.sh` (vision gate) or `vision_golden.py record` with `MMPROJ=` llama-server, then
    `compare`. Equal prompt tokens first; a mismatch is the size rule, the markers or the chat rendering.

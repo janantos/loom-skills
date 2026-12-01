@@ -241,12 +241,22 @@ if arch == "gemma3":
         cfg["logit_softcap"] = A("final_logit_softcapping")
     cfg["extra_eos_ids"] = sorted((set(cfg["extra_eos_ids"]) | {tokens.index("<end_of_turn>")} if "<end_of_turn>" in tokens
                                    else set(cfg["extra_eos_ids"])) - {eos})
-    # Not in the starter's attention: the 27B's query scale 1/sqrt(hidden/heads) instead of 1/sqrt(head_dim), and the
-    # 4B-27B global layers' linear RoPE scaling (rope.scaling.factor 8).
-    if BLOCKS == 62 or (A("rope.scaling.type") or "none") != "none":
-        print(f"WARNING: unsupported gemma3 variant: query scale 1/sqrt({H // heads}) (27B) or RoPE scaling "
-              f"{A('rope.scaling.type')} x{A('rope.scaling.factor')}: the starter scales queries by 1/sqrt(head_dim) and "
-              "does not scale RoPE (agent port)")
+    # The sandwich post-norms use the model's RMS eps (build_norm LLM_NORM_RMS: f_norm_rms_eps), not gen_llm's 1e-8
+    # default: with 1e-8 TranslateGemma-12B (48 layers) drifted from llama.cpp in the deep layers (compare gate 7 of 14
+    # prompts bad, gaps up to 7.9; with the model's 1e-6: 0 bad, max gap 0.11).
+    cfg["post_norm_eps"] = cfg["rms_eps"]
+    # 4B-27B: linear RoPE scaling (rope.scaling.factor 8) on the global layers only (llama.cpp: freq_scale = 1/factor,
+    # rope_freq_scale_train_swa = 1). Dividing every pair's frequency by the factor is the same rotation, and gen_llm
+    # applies rope_freq_factors to the global layers only (g_qk_rope_store_swa takes none).
+    if (A("rope.scaling.type") or "none") == "linear" and (A("rope.scaling.factor") or 1.0) > 1.0:
+        cfg["rope_freq_factors"] = [float(A("rope.scaling.factor"))] * ((cfg.get("rope_dims") or cfg["head_dim"]) // 2)
+        print(f"rope scaling: linear x{A('rope.scaling.factor')} on the global layers (rope_freq_factors)")
+    elif (A("rope.scaling.type") or "none") != "none":
+        print(f"WARNING: unsupported gemma3 RoPE scaling {A('rope.scaling.type')} (agent port)")
+    # Not in the starter's attention: the 27B's query scale 1/sqrt(hidden/heads) instead of 1/sqrt(head_dim).
+    if BLOCKS == 62:
+        print(f"WARNING: unsupported gemma3 variant: query scale 1/sqrt({H // heads}) (27B): the starter scales queries by "
+              "1/sqrt(head_dim) (agent port)")
 # Attention output gate activations llama.cpp hard-codes per architecture (default sigmoid): laguna's is softplus.
 GATE_ACT = {"laguna": "softplus"}
 if arch in GATE_ACT and cfg["attn_gate"]:

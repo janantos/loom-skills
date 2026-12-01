@@ -64,6 +64,12 @@ from mv_rows import flash2_deep_from  # noqa: E402
 ROLE = os.environ.get("FLASH2_ROLE", "")
 PARTIAL = ROLE == "partial"
 DEEP = flash2_deep_from(_c) if T == "llm" and (ROLE or TS == 1) and not PARTIAL else 0
+# Non-causal image spans (cfg vision.non_causal; llama.cpp mtmd_decode_use_non_causal: Gemma 3): the rows of one image see
+# each other in both directions. An extra launch argument %vis[t] holds the last position token t may see: its own for
+# text (the causal mask as before), the image's last row (in this epoch) for an image row (gen_llm g_token_vis). The key
+# loop runs to the largest such position of the block; those keys are image rows of this epoch, stored before the launch.
+NC = T == "llm" and bool((_c.get("vision") or {}).get("non_causal"))
+assert not NC or (TS == 1 and not DEEP), "vision.non_causal: one tile per workgroup and no depth dispatch"
 W = G * TS                       # waves per workgroup
 LANES = 32 * W
 # K/V staging tiles head_dim over 32*GP slots (GP: W rounded down to a power of two). With a power-of-two wave
@@ -415,6 +421,8 @@ if CFG["sinks"]:
 LMAX = "\n".join(["    %lmax_c0 = scalar.addf %lmax0, %zero_f : f32"] + [f"    %lmax_c{kb} = scalar.maxnumf %lmax_c{kb - 1}, %lmax{kb} : f32" for kb in range(1, KB)] + [f"    %lmax = scalar.addf %lmax_c{KB - 1}, %zero_f : f32"])
 LSUM = "\n".join(["    %lsum_c0 = scalar.addf %ls0, %zero_f : f32"] + [f"    %lsum_c{kb} = scalar.addf %lsum_c{kb - 1}, %ls{kb} : f32" for kb in range(1, KB)] + [f"    %lsum = scalar.addf %lsum_c{KB - 1}, %zero_f : f32"])
 KEYMAX = "%pos_hi" if PARTIAL else "%pos_last"   # a partial tile stages no key past its last live position
+if NC:   # ... nor past the image rows its queries see
+    KEYMAX = "%stage_hi"
 STAGE = f"""    %key_pos = index.add %tile_first, %st_key : index
     %key_valid = index.cmp ule, %key_pos, {KEYMAX} : index
     %kvals, %vvals = scf.if %key_valid -> (vector<{DPT}xf16>, vector<{DPT}xf16>) {{
@@ -632,6 +640,31 @@ QTOKEN_PARTIAL = """%col_ge = index.cmp uge, %lane_col, %off : index
 if PARTIAL:
     HEAD = HEAD.replace("  %pos_last = index.add %pos0, %c15 : index\n", "  %pos_last = index.add %pos0, %c15 : index\n" + POSHI, 1)
     assert "%pos_hi = " in HEAD
+if NC:
+    _n = ("  %vis_cnt32 = scalar.addi %hi_cnt, %hi_one_i32 : i32\n  %vis_cnt_b = scalar.assume %vis_cnt32 [range(%vis_cnt32, 1, 16)] : i32\n"
+          "  %vis_n = index.cast %vis_cnt_b : i32 to index\n") if PARTIAL else "  %vis_n = index.constant 16 : index\n"
+    _vis = f'''  // vision.non_causal: the largest position the block's live queries see (%vis), and the key range up to it
+  %vis_view = buffer.view %vis[%origin] : buffer -> view<[%tokens]xi32>
+{_n}  %vis_hi32 = scf.for %vk = [%c0 to %vis_n step %c1](%vm = %pos0_32 : i32) -> (i32) {{
+    %vt_raw = index.add %first_token, %vk : index
+    %vt_in = index.cmp ult, %vt_raw, %tokens : index
+    %vt_c = scf.select %vt_in, %vt_raw, %first_token : index
+    %vt = index.assume %vt_c [lt(%vt_c, %tokens)] : index
+    %vv = view.load %vis_view[%vt] : view<[%tokens]xi32> -> i32
+    %vmax = scalar.maxsi %vm, %vv : i32
+    scf.yield %vmax : i32
+  }}
+  %vis_hi_b = scalar.assume %vis_hi32 [range(%vis_hi32, 0, 262143)] : i32
+  %vis_hi = index.cast %vis_hi_b : i32 to index
+  %pos_end = index.max %pos_last, %vis_hi : index
+  %stage_hi = index.max {"%pos_hi" if PARTIAL else "%pos_last"}, %vis_hi : index
+'''
+    _ks = "  %key_span = index.sub %pos_last, %key_low : index\n"
+    assert HEAD.count(_ks) == 1
+    HEAD = HEAD.replace(_ks, _vis + "  %key_span = index.sub %pos_end, %key_low : index\n")
+    _ql = ("\n  %visq_view = buffer.view %vis[%origin] : buffer -> view<[%tokens]xi32>"
+           "\n  %ql32 = view.load %visq_view[%q_token] : view<[%tokens]xi32> -> i32\n  %ql_v = vector.splat %ql32 : vector<8xi32>")
+    QTOKEN += _ql; QTOKEN_PARTIAL += _ql
 text = "\n".join(U).replace("@@STAGING_SLOTS@@", staging_slots(), 1)
 for key, value in {"@@LAUNCH@@": LAUNCH, "@@HEAD@@": HEAD,
                    "@@TRUE_CONST@@": "  %true_const = scalar.constant true : i1\n" if TS == 1 else "",
@@ -640,6 +673,32 @@ for key, value in {"@@LAUNCH@@": LAUNCH, "@@HEAD@@": HEAD,
                    "@@QTOKEN@@": QTOKEN_PARTIAL if PARTIAL else QTOKEN}.items():
     text = text.replace(key, value, 1)
 text = text.replace("@@TILE_LIMIT@@", "%tile_count4" if PARTIAL else "%tile_count")
+if NC:
+    import re as _re
+    _sig = "%arena: buffer, %out: buffer) {"
+    assert text.count(_sig) == 1, text.count(_sig)
+    text = text.replace(_sig, "%arena: buffer, %out: buffer, %vis: buffer) {")
+    text, _nm = _re.subn(r"(%causal\d+ = vector\.cmpi sle, %kpos\d+), %qp_v", r"\1, %ql_v", text)
+    assert _nm == KB, _nm
+    # The masked P V^T path (a block with keys some column must not see) zeroes V per query column past that column's limit:
+    # the column's %vis (its query token: ENTRY + column, a partial tile ENTRY + column - OFF), not its position.
+    def _col_limit(m):
+        q, d, kb = m.group(1), m.group(2), m.group(3); mc = f"%mc_{d}_{kb}"; t = f"{d}_{kb}"
+        rel = (f"        %vge{t} = index.cmp uge, {mc}, %off : index\n        %vrel{t} = index.sub {mc}, %off : index\n"
+               f"        %vrc{t} = scf.select %vge{t}, %vrel{t}, %c0 : index\n        %vct_raw{t} = index.add %first_token, %vrc{t} : index\n") if PARTIAL \
+            else f"        %vct_raw{t} = index.add %first_token, {mc} : index\n"
+        return (rel + f"        %vct_in{t} = index.cmp ult, %vct_raw{t}, %tokens : index\n"
+                f"        %vct_c{t} = scf.select %vct_in{t}, %vct_raw{t}, %first_token : index\n"
+                f"        %vct{t} = index.assume %vct_c{t} [lt(%vct_c{t}, %tokens)] : index\n"
+                f"        {q} = view.load %visq_view[%vct{t}] : view<[%tokens]xi32> -> i32")
+    text, _nq = _re.subn(r"        (%qc(\d+)_(\d+)) = scalar\.addi %pos0_i32, %mci\d+_\d+ : i32", _col_limit, text)
+    assert _nq == KB * NF, (_nq, KB * NF)
+    # a block past the tile's last position may hold keys an image row sees: dead only past the block's largest %vis
+    _p15 = "    %pos15_i32 = scalar.addi %pos0_i32, %c15_i32m : i32\n"
+    assert text.count(_p15) == 1
+    text = text.replace(_p15, _p15 + "    %posend_i32 = index.cast %pos_end : index to i32\n")
+    text, _nd = _re.subn(r"(%nb_dead\d+ = scalar\.cmpi sgt, %base\d+), %pos15_i32", r"\1, %posend_i32", text)
+    assert _nd == KB, _nd
 if TS > 1:
     text = text.replace("@@SUBTILES@@", subtiles(), 1)
 # constants used above

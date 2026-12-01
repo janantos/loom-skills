@@ -313,7 +313,7 @@
      main()
 --- a/inspect_gguf.py
 +++ b/inspect_gguf.py
-@@ -369,6 +369,9 @@
+@@ -381,6 +381,9 @@
              # Granite Vision (greedy, Q4_K_M) writes `<tool_call>{...}` and ends the turn without `</tool_call>`: the call is complete
              # when its object closes (build.py patch_calls_close_optional)
              chat["calls_close_optional"] = True

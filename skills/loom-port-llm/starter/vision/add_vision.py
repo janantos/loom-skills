@@ -16,11 +16,15 @@ MARKERS = {
     "qwen2.5vl_merger": ("<|vision_start|>", "<|vision_end|>"),
     "muse-glimmer": ("<|image_start|>", "<|image_end|>"),
     "granite4_vision": ("", "\n"),   # mtmd: no begin marker, a newline after the embeddings
+    "gemma3": ("<start_of_image>", "<end_of_image>"),
 }
 # Kits whose chat program renders whole conversations: image requests use the generic per-message renderer;
 # the generation prompt and the output parser's first state come from (generic state -> kit state map) or
 # from the kit's own chat_end ("format").
 END_STATES = {"gemma4": [3, 1], "atem": "format"}
+# Families whose image rows attend to each other in both directions in the text model (llama.cpp
+# mtmd_decode_use_non_causal; gen_flash2.py vision.non_causal). Gemma 4 above E4B also does, through the gemma4 kit.
+NON_CAUSAL = ("gemma3",)
 # Families whose text model uses multi-axis RoPE for image tokens (llama.cpp MTMD_POS_TYPE_MROPE).
 MROPE_FAMILIES = ("qwen3vl_merger", "qwen2.5vl_merger")
 PREFERENCE = ("F16", "BF16", "F32", "Q8_0")
@@ -73,6 +77,8 @@ def main():
     fam = vc["family"]
     beg, end = MARKERS[fam]
     block = {"mmproj": path, "family": fam, "img_begin": beg, "img_end": end}
+    if fam in NON_CAUSAL:
+        block["non_causal"] = True
     if fam in MROPE_FAMILIES or vc["deepstack"]:   # text-side facts from the model's GGUF
         import gguf
         r = gguf.GGUFReader(cfg["gguf"]); arch = cfg.get("arch", "")

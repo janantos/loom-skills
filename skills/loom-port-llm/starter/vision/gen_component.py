@@ -79,10 +79,42 @@ def copy_kernel():
 
 
 FILTER = {"gemma4v": "bicubic", "qwen3vl_merger": "bicubic", "qwen2.5vl_merger": "bicubic", "muse-glimmer": "lanczos",
-          "granite4_vision": "bicubic"}
+          "granite4_vision": "bicubic", "gemma3": "bilinear"}
 # granite4_vision (llava-next anyres): the stage's extra config beyond the canvas (grid) size, from the request metadata
 # [canvas w, canvas h, content w, content h, unpadded grid w, unpadded grid h] (gen_chat_vision.geometry)
 ANYRES_KEYS = ("content_w", "content_h", "unpad_w", "unpad_h")
+# gemma3 (one fixed size, letterboxed): the resized content's size inside the canvas (gen_chat_vision.geometry_letterbox)
+LETTERBOX_KEYS = ("content_w", "content_h")
+
+
+def letterbox_resize(rk, c):
+    """gemma3: the content (content_w x content_h, aspect kept) through the header-driven passes, then centred in the black
+    S x S canvas (llama.cpp mtmd_image_preprocessor_fixed_size: img_tool::resize with PAD_CEIL)."""
+    lb = G.letterbox(c["tile"])[0]
+    return f'''  %content_w = config.get @vision.content_w : index
+  %content_h = config.get @vision.content_h : index
+  %ctwo = index.constant 2 : index
+  %offx0 = index.sub %img_w, %content_w : index
+  %offx = index.div %offx0, %ctwo : index
+  %offy0 = index.sub %img_h, %content_h : index
+  %offy = index.div %offy0, %ctwo : index
+  %wide_n = index.mul %max_rows, %content_w : index
+  %wide_n3 = index.mul %wide_n, %c3 : index
+  %wide_bpe = index.constant 1 : offset
+  %wide_size = index.scale %wide_n3, %wide_bpe : index, offset -> offset
+  %wide = buffer.alloca<global> align(256) %wide_size : buffer
+  %pix_size = index.scale %n_pix, %wide_bpe : index, offset -> offset
+  %pix = buffer.alloca<global> align(256) %pix_size : buffer
+  %pixf_bpe = index.constant 4 : offset
+  %pixf_size = index.scale %n_pix, %pixf_bpe : index, offset -> offset
+  %pixf = buffer.alloca<global> align(256) %pixf_size : buffer
+  %rf_px = index.mul %content_w, %content_h : index
+  %rf_n = index.mul %rf_px, %c3 : index
+  %rf_size = index.scale %rf_n, %wide_bpe : index, offset -> offset
+  %rf = buffer.alloca<global> align(256) %rf_size : buffer
+  kernel.launch @{rk[0][0]}[%content_w, %max_rows](%content_w, %max_rows, %input, %wide) : [index, index](index, index, buffer, buffer)
+  kernel.launch @{rk[1][0]}[%content_h, %content_w](%content_h, %content_w, %input, %wide, %rf) : [index, index](index, index, buffer, buffer, buffer)
+  kernel.launch @{lb}[%n_pix](%n_pix, %content_w, %content_h, %offx, %offy, %rf, %pix) : [index](index, index, index, index, index, buffer, buffer)'''
 
 
 def anyres_prelude(c):
@@ -153,13 +185,15 @@ def encoder_program(c, max_side=4096):
     for n, s in rk:
         kernels[n] = s
     ck = copy_kernel(); kernels[ck[0]] = ck[1]
-    anyres = c["family"] == EN.GRANITE
+    anyres = c["family"] == EN.GRANITE; letterboxed = c["family"] == EN.GEMMA3
     if anyres:
         sk = G.tile_stack(c["tile"]); kernels[sk[0]] = sk[1]
+    if letterboxed:
+        lk = G.letterbox(c["tile"]); kernels[lk[0]] = lk[1]
     P, m, E = c["patch"], c["merge"], c["E"]
     L = ['''config.decl @vision.height : %value: index where [range(%value, 1, 16384)]
 config.decl @vision.width : %value: index where [range(%value, 1, 16384)]
-''' + "".join(f"config.decl @vision.{k} : %value: index where [range(%value, 1, 16384)]\n" for k in (ANYRES_KEYS if anyres else ())) + '''
+''' + "".join(f"config.decl @vision.{k} : %value: index where [range(%value, 1, 16384)]\n" for k in stage_keys(c)) + '''
 command.def public @vision_encode() launch(%weights: buffer, %input: buffer, %output: buffer) {''',
          (anyres_prelude(c) if anyres else '''  %img_h = config.get @vision.height : index
   %img_w = config.get @vision.width : index''') + f'''
@@ -199,6 +233,8 @@ command.def public @vision_encode() launch(%weights: buffer, %input: buffer, %ou
     # resize: input payload -> wide (src_h x dst_w x 3) -> pix (dst_h x dst_w x 3)
     if anyres:
         L.append(anyres_resize(rk, c))
+    elif letterboxed:
+        L.append(letterbox_resize(rk, c))
     else:
         L.append(f'''  %wide_n = index.mul %max_rows, %img_w : index
   %wide_n3 = index.mul %wide_n, %c3 : index
@@ -261,7 +297,7 @@ command.def public @vision_encode() launch(%weights: buffer, %input: buffer, %ou
 
 def stage_keys(c):
     """@vision_stage's config keys after (height, width): granite4_vision's anyres sizes."""
-    return ANYRES_KEYS if c["family"] == EN.GRANITE else ()
+    return ANYRES_KEYS if c.get("family") == EN.GRANITE else LETTERBOX_KEYS if c.get("family") == EN.GEMMA3 else ()
 
 
 def stage_decl(c):
@@ -320,7 +356,7 @@ def control_program(c, out_dim, max_rows, scratch_bytes):
                            f"  %dst_w = view.load %meta[0] : view<{nm}xi32> -> i32", f"  %dst_h = view.load %meta[1] : view<{nm}xi32> -> i32"]
                           + [f"  %{k} = view.load %meta[{i + 2}] : view<{nm}xi32> -> i32" for i, k in enumerate(keys)])
     extra64 = "".join(f"  %{k}64 = scalar.extui %{k} : i32 to i64\n" for k in keys)
-    if keys:   # anyres: the overview's rows plus the unpadded grid rows, each with its newline
+    if c.get("family") == EN.GRANITE:   # anyres: the overview's rows plus the unpadded grid rows, each with its newline
         o = c["out_side"]
         rows_rule = f'''  %one_r = scalar.constant 1 : i32
   %up1_r = scalar.addi %unpad_w, %one_r : i32

@@ -119,6 +119,42 @@ def geometry_anyres(pinpoints, tile, out_side):
 ''')
     return "\n".join(L)
 
+# gemma3 (one fixed size, letterboxed): @vision_geometry returns these metadata words after (canvas w, canvas h, rows)
+LETTERBOX_META = ("content_w", "content_h")
+
+def geometry_letterbox(S, rows):
+    """@vision_geometry(w, h) -> (S, S, rows, content w, content h): llama.cpp mtmd_image_preprocessor_fixed_size, i.e.
+    img_tool::resize PAD_CEIL into an S x S canvas: scale = min(S / w, S / h) in F32, content = min(ceil(side * scale), S),
+    the source size itself when it already is S x S (preprocess.letterbox)."""
+    return f'''func.def @vision_geometry(%w: i32, %h: i32) -> (i32, i32, i32, i32, i32) {{
+  %S = scalar.constant {S} : i32
+  %Sf = scalar.constant {float(S)} : f32
+  %wf = scalar.uitofp %w : i32 to f32
+  %hf = scalar.uitofp %h : i32 to f32
+  %pw = scalar.divf %Sf, %wf : f32
+  %ph = scalar.divf %Sf, %hf : f32
+  %pl = scalar.cmpf olt, %pw, %ph : f32
+  %ps = scf.select %pl, %pw, %ph : f32
+  %pcwf = scalar.mulf %wf, %ps : f32
+  %pchf = scalar.mulf %hf, %ps : f32
+  %pcwc = scalar.ceilf %pcwf : f32
+  %pchc = scalar.ceilf %pchf : f32
+  %pcw0 = scalar.fptoui %pcwc : f32 to i32
+  %pch0 = scalar.fptoui %pchc : f32 to i32
+  %pcwl = scalar.cmpi ult, %pcw0, %S : i32
+  %pchl = scalar.cmpi ult, %pch0, %S : i32
+  %pcw = scf.select %pcwl, %pcw0, %S : i32
+  %pch = scf.select %pchl, %pch0, %S : i32
+  %same_w = scalar.cmpi eq, %w, %S : i32
+  %same_h = scalar.cmpi eq, %h, %S : i32
+  %same = scalar.andi %same_w, %same_h : i1
+  %cw = scf.select %same, %w, %pcw : i32
+  %ch = scf.select %same, %h, %pch : i32
+  %rows = scalar.constant {rows} : i32
+  func.return %S, %S, %rows, %cw, %ch : i32, i32, i32, i32, i32
+}}
+'''
+
 def geometry(fam, P, m, tmin, tmax, half_even):
     """@vision_geometry(w, h) -> (tw, th, rows): llama.cpp mtmd target size for this projector family."""
     f = P * m

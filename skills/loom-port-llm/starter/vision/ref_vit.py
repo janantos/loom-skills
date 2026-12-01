@@ -289,7 +289,34 @@ def granite4_vision(W, KV, img, normalized=False, grid=None, unpad=None):
     g = np.concatenate([g, np.broadcast_to(nl, (uh, 1, C))], 1).reshape(-1, C)
     return np.concatenate([out[0], g], 0)
 
-ENCODERS = {"muse-glimmer": lambda W, KV, img: muse_glimmer(W, KV, img, normalized=True), "gemma4v": gemma4v, "qwen3vl_merger": lambda W, KV, img: qwen_vl(W, KV, img, normalized=True)}
+def gemma3(W, KV, img, normalized=False):
+    """Gemma 3 (llama.cpp siglip.cpp, PROJECTOR_TYPE_GEMMA3). img: float32 [S, S, 3], S = clip.vision.image_size (the
+    preprocessor letterboxes the image into it). SigLIP: patch embedding (+ bias), learned positions, pre-norm blocks with
+    LayerNorm, separate q/k/v with biases, no rotary, tanh-GELU FFN, post_ln; then a k x k average pool of the side x side
+    patch grid (k = clip.vision.projector.scale_factor, default 4; raster order), RMSNorm times mm.soft_emb_norm, and
+    mm.input_projection (stored [E, out]: the GGUF keeps the HF matrix untransposed, llama.cpp transposes it)."""
+    P = KV["clip.vision.patch_size"]; E = KV["clip.vision.embedding_length"]; NH = KV["clip.vision.attention.head_count"]
+    eps = KV.get("clip.vision.attention.layer_norm_epsilon", 1e-6); D = E // NH; S = img.shape[0]; side = S // P; n = side * side
+    k = KV.get("clip.vision.projector.scale_factor", 4)
+    x = img if normalized else (img - np.array(KV["clip.vision.image_mean"], np.float32)) / np.array(KV["clip.vision.image_std"], np.float32)
+    patches = x.reshape(side, P, side, P, 3).transpose(0, 2, 4, 1, 3).reshape(n, 3 * P * P)
+    h = patches @ W["v.patch_embd.weight"].reshape(E, -1).T + W["v.patch_embd.bias"] + W["v.position_embd.weight"].reshape(n, E)
+    nb = len({kk.split(".")[2] for kk in W if kk.startswith("v.blk.")})
+    for i in range(nb):
+        p = f"v.blk.{i}."
+        cur = ln(h, W[p + "ln1.weight"], W[p + "ln1.bias"], eps)
+        q, kk, v = (Lin(W, p + nm)(cur).reshape(n, NH, D).transpose(1, 0, 2) for nm in ("attn_q", "attn_k", "attn_v"))
+        sc = q @ kk.transpose(0, 2, 1) / math.sqrt(D); sc -= sc.max(-1, keepdims=True); a = np.exp(sc); a /= a.sum(-1, keepdims=True)
+        h = h + Lin(W, p + "attn_out")((a @ v).transpose(1, 0, 2).reshape(n, E))
+        cur = ln(h, W[p + "ln2.weight"], W[p + "ln2.bias"], eps)
+        h = tr(f"layer_out-{i}", h + Lin(W, p + "ffn_down")(gelu_tanh(Lin(W, p + "ffn_up")(cur))))
+    h = ln(h, W["v.post_ln.weight"], W["v.post_ln.bias"], eps)
+    g = tr("pooled", h.reshape(side // k, k, side // k, k, E).mean((1, 3)).reshape(-1, E))
+    g = rms(g, W["mm.soft_emb_norm.weight"], eps)
+    return g @ W["mm.input_projection.weight"]
+
+ENCODERS = {"muse-glimmer": lambda W, KV, img: muse_glimmer(W, KV, img, normalized=True), "gemma4v": gemma4v, "qwen3vl_merger": lambda W, KV, img: qwen_vl(W, KV, img, normalized=True),
+            "gemma3": lambda W, KV, img: gemma3(W, KV, img, normalized=True)}
 ENCODERS["qwen2.5vl_merger"] = ENCODERS["qwen3vl_merger"]
 
 if __name__ == "__main__":

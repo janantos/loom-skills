@@ -1849,6 +1849,53 @@ kernel.def export("g_post_add_norm") @g_post_add_norm(%tokens: index) {{
   kernel.return
 }}
 """
+# Non-causal image spans (cfg vision.non_causal: Gemma 3, llama.cpp mtmd_decode_use_non_causal): %vis[t] = the last
+# position input t may attend to, its own for text, the last row of its image (the run of live image rows of one row at
+# consecutive positions in this epoch) for an image row. gen_flash2.py's prefill kernels mask keys > %vis[query] and run
+# their key loop to the block's largest %vis (an image arrives in one prefill run: its rows are one run of the epoch).
+VIS_NC = bool(VISION and VISION.get("non_causal"))
+VIS_ALLOC = ""
+if VIS_NC:
+    VIS_ALLOC = ("  %vis = buffer.alloca<global> align(256) %list_size : buffer\n"
+                 "  kernel.launch @g_token_vis[%t](%t, %tokens, %metadata, %info, %vis) : [index](index, buffer, buffer, buffer, buffer)\n")
+    NORMS += """
+kernel.def export("g_token_vis") @g_token_vis(%tokens: index) {
+  %c1 = index.constant 1 : index
+  kernel.launch.config workgroups(%tokens, %c1, %c1) workgroup_size(%c1, %c1, %c1) : index
+} launch(%tokens_arg: index, %ids: buffer, %meta: buffer, %info: buffer, %vis: buffer) {
+  %tokens = index.assume %tokens_arg [range(%tokens_arg, 1, 8192)] : index
+  %token_id = kernel.workgroup.id<x> : index
+  %token = index.assume %token_id [lt(%token_id, %tokens)] : index
+  %zero = index.constant 0 : offset
+  %c1i = index.constant 1 : index
+  %c0_i32 = scalar.constant 0 : i32
+  %c1_i32 = scalar.constant 1 : i32
+""" + ids_prelude() + """  %info_view = buffer.view %info[%zero] : buffer -> view<[%tokens]x4xi32>
+  %vis_view = buffer.view %vis[%zero] : buffer -> view<[%tokens]xi32>
+  %row = view.load %info_view[%token, 0] : view<[%tokens]x4xi32> -> i32
+  %pos = view.load %info_view[%token, 1] : view<[%tokens]x4xi32> -> i32
+  """ + '%feat_live_w = view.load %info_view[%token, 2] : view<[%tokens]x4xi32> -> i32\n  %feat_live = scalar.cmpi ne, %feat_live_w, %c0_i32 : i32\n  %feat_word = scf.if %mixed -> (i32) {\n    %feat_e0 = index.mul %token, %id_stride : index\n    %feat_e1 = index.add %feat_e0, %c1i : index\n    %feat_e = index.assume %feat_e1 [lt(%feat_e1, %n_ids)] : index\n    %feat_w = view.load %ids_flat[%feat_e] : view<[%n_ids]xi32> -> i32\n    scf.yield %feat_w : i32\n  } else {\n    scf.yield %c0_i32 : i32\n  }\n  %feat_has = scalar.cmpi ne, %feat_word, %c0_i32 : i32\n  %feat = scalar.andi %feat_has, %feat_live : i1' + """
+  %after = index.add %token, %c1i : index
+  %alive, %count = scf.for %k = [%after to %tokens step %c1i](%a = %feat : i1, %n = %c0_i32 : i32) -> (i1, i32) {
+    %bk = index.assume %k [lt(%k, %tokens)] : index
+    %k_row = view.load %info_view[%bk, 0] : view<[%tokens]x4xi32> -> i32
+    %k_pos = view.load %info_view[%bk, 1] : view<[%tokens]x4xi32> -> i32
+    """ + '%k_feat_live_w = view.load %info_view[%bk, 2] : view<[%tokens]x4xi32> -> i32\n    %k_feat_live = scalar.cmpi ne, %k_feat_live_w, %c0_i32 : i32\n    %k_feat_word = scf.if %mixed -> (i32) {\n      %k_feat_e0 = index.mul %bk, %id_stride : index\n      %k_feat_e1 = index.add %k_feat_e0, %c1i : index\n      %k_feat_e = index.assume %k_feat_e1 [lt(%k_feat_e1, %n_ids)] : index\n      %k_feat_w = view.load %ids_flat[%k_feat_e] : view<[%n_ids]xi32> -> i32\n      scf.yield %k_feat_w : i32\n    } else {\n      scf.yield %c0_i32 : i32\n    }\n    %k_feat_has = scalar.cmpi ne, %k_feat_word, %c0_i32 : i32\n    %k_feat = scalar.andi %k_feat_has, %k_feat_live : i1' + """
+    %n1 = scalar.addi %n, %c1_i32 : i32
+    %want = scalar.addi %pos, %n1 : i32
+    %same_row = scalar.cmpi eq, %k_row, %row : i32
+    %next_pos = scalar.cmpi eq, %k_pos, %want : i32
+    %ok0 = scalar.andi %same_row, %next_pos : i1
+    %ok1 = scalar.andi %ok0, %k_feat : i1
+    %still = scalar.andi %a, %ok1 : i1
+    %n_next = scf.select %still, %n1, %n : i32
+    scf.yield %still, %n_next : i1, i32
+  }
+  %last = scalar.addi %pos, %count : i32
+  view.store %last, %vis_view[%token] : i32, view<[%tokens]xi32>
+  kernel.return
+}
+"""
 
 
 ROW_SCALE = r"""
@@ -6190,7 +6237,7 @@ command.def public @llm_advance() launch(%weights: buffer, %residual: buffer, %m
   %list_size = index.scale %t, %list_entry : index, offset -> offset
   %count_size = index.constant 256 : offset
   %flash_tiles = buffer.alloca<global> align(256) %list_size : buffer
-  %fallback_list = buffer.alloca<global> align(256) %list_size : buffer
+{VIS_ALLOC}  %fallback_list = buffer.alloca<global> align(256) %list_size : buffer
   %fallback_count = buffer.alloca<global> align(256) %count_size : buffer
   scf.if %gemm {{
     kernel.launch @g_attention_fallback_list[%t](%t, %info, %flash_tiles, %fallback_list, %fallback_count) : [index](index, buffer, buffer, buffer, buffer)
@@ -6269,7 +6316,7 @@ command.def public @llm_advance() launch(%weights: buffer, %residual: buffer, %m
           rope_k = "g_qk_rope_store_swa" if SWA_ROPE and i in sliding else "g_qk_rope_store"
           T.append(f"""  kernel.launch @{rope_k}[%t](%t, %layer_{i}, %rope_{i}, %context, %pool, %q, %k, %v, {qn}, {kn}, %info, %origins, %arena{", %metadata, %tokens" if MROPE else ""}{bias_args}) : [index](index, index, i32, index, index, buffer, buffer, buffer, {nty}, {nty}, buffer, buffer, buffer{", buffer, buffer" if MROPE else ""}{bias_types})
   scf.if %gemm {{
-    kernel.launch @g_attention_flash2[%t](%t, %layer_{i}, %sliding_{i}, %context, %pool, %q, {gate}, %info, %flash_tiles, %origins, %arena, %o) : [index](index, index, i32, index, index, buffer, {gty}, buffer, buffer, buffer, buffer, buffer)
+    kernel.launch @g_attention_flash2[%t](%t, %layer_{i}, %sliding_{i}, %context, %pool, %q, {gate}, %info, %flash_tiles, %origins, %arena, %o{", %vis" if VIS_NC else ""}) : [index](index, index, i32, index, index, buffer, {gty}, buffer, buffer, buffer, buffer, buffer{", buffer" if VIS_NC else ""})
     kernel.launch @g16_attention_split_listed[%fallback_count](%t, %fallback_list, %layer_{i}, %sliding_{i}, %context, %pool, %q, %info, %origins, %arena, %pacc, %pml) : [buffer](index, buffer, index, i32, index, index, buffer, buffer, buffer, buffer, buffer, buffer)
     kernel.launch @g16_attention_combine_listed[%fallback_count](%t, %fallback_list, %sliding_{i}, %info, %pacc, %pml, {gate}, %o) : [buffer](index, buffer, i32, buffer, buffer, buffer, {gty}, buffer)
   }} else {{

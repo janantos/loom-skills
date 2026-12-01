@@ -27,6 +27,8 @@ def patch_control(text, custom_chat, vcfg, vc):
     fam = vc["family"]
     if fam == EN.GRANITE:   # llava-next anyres: canvas + content + unpadded grid from the candidate resolutions
         geo = GCV.geometry_anyres(vc["pinpoints"], vc["tile"], vc["out_side"]); extra_meta = GCV.ANYRES_META
+    elif fam == EN.GEMMA3:   # one fixed size: the image letterboxed into it, (side / merge)^2 rows
+        geo = GCV.geometry_letterbox(vc["tile"], (vc["tile"] // (vc["patch"] * vc["merge"])) ** 2); extra_meta = GCV.LETTERBOX_META
     else:
         F = PP.FAMILY[fam]; extra_meta = ()
         geo = GCV.geometry(fam, vc["patch"], F["merge"], F["tokens"][0], F["tokens"][1], F["half_even"])
@@ -179,6 +181,11 @@ def write_component(pkg, card, vcfg, vc, max_rows=None):
         canvas = max(w * h for w, h in vc["pinpoints"]); widest = max(w for w, _ in vc["pinpoints"])
         scratch = sum((Tp if r == "Tp" else Mp) * w * b for r, w, b in EN.buffer_exprs(vc).values()) \
             + 4096 * widest * 3 + canvas * 3 + tiles * vc["tile"] ** 2 * 3 * 5 + vc["tile"] ** 2 * 3
+    elif fam == EN.GEMMA3:   # one stage: the fixed canvas (the default stage is the only one), content = the whole canvas
+        S = vc["tile"]; T = (S // vc["patch"]) ** 2; M = T // vc["merge"] ** 2; max_rows = M
+        open(os.path.join(prog, "vision_prepare.loom"), "w").write(GC.prepare_program(vc, (S, S), vc["out_row"], max_rows, [S, S]))
+        Tp = -(-T // 256) * 256; Mp = -(-M // 64) * 64
+        scratch = sum((Tp if r == "Tp" else Mp) * w * b for r, w, b in EN.buffer_exprs(vc).values()) + 4096 * S * 3 + S * S * 3 * 2
     else:
         F = PP.FAMILY[fam]; f = vc["patch"] * F["merge"]
         max_rows = max_rows or F["tokens"][1]

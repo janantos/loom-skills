@@ -5,9 +5,10 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import gen_component as GC, vk_common as V, preprocess as PP
 d = os.environ.get("VISION_TEST_DIR", os.path.join(tempfile.gettempdir(), "loom_vision_tests")); os.makedirs(d, exist_ok=True)
 rng = np.random.default_rng(7); ok = True
-for filt in ["bicubic", "lanczos"]:
+for filt in ["bicubic", "lanczos", "bilinear"]:   # bilinear: gemma3 (letterboxed into 896 x 896)
     (hn, hs), (vn, vs) = GC.resize_kernels(filt); cases = []; refs = []
-    for (sw, sh, dw, dh, cin) in [(800, 500, 816, 480, 3), (640, 480, 624, 480, 4), (300, 1200, 288, 1152, 3)]:
+    for (sw, sh, dw, dh, cin) in [(800, 500, 816, 480, 3), (640, 480, 624, 480, 4), (300, 1200, 288, 1152, 3)] + (
+            [(1400, 500, 896, 320, 3), (1200, 700, 896, 523, 4)] if filt == "bilinear" else []):
         img = rng.integers(0, 256, (sh, sw, cin)).astype(np.uint8)
         off = 64 + 160
         payload = np.zeros(off + img.size, np.uint8); payload[off:] = img.reshape(-1)

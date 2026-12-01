@@ -7,7 +7,8 @@ except ImportError:
     gguf = None
 import gen_vision as G
 
-FAMILIES = ("gemma4v", "qwen3vl_merger", "qwen2.5vl_merger", "muse-glimmer", "granite4_vision")
+FAMILIES = ("gemma4v", "qwen3vl_merger", "qwen2.5vl_merger", "muse-glimmer", "granite4_vision", "gemma3")
+GEMMA3 = "gemma3"   # SigLIP at one fixed letterboxed size (no rotary), k x k average pool, RMSNorm, input projection
 GRANITE = "granite4_vision"   # llava-next anyres tiles (overview + grid), SigLIP per tile, one WindowQFormer block per feature layer
 QWEN_VL = ("qwen3vl_merger", "qwen2.5vl_merger")   # 2x2-block token order, vision M-RoPE, 2x2 merge MLP
 
@@ -34,12 +35,22 @@ def config(path):
              mean=_kv(r, "clip.vision.image_mean"), std=_kv(r, "clip.vision.image_std"), tensors=tens)
     c["merge"] = 3 if fam == "gemma4v" else 2
     c["merge"] = _kv(r, "clip.vision.spatial_merge_size", c["merge"]) if fam != "gemma4v" else _kv(r, "clip.vision.projector.scale_factor", 3)
+    if fam == GEMMA3:   # llama.cpp mtmd-model.cpp: n_merge 4 unless the projector says otherwise (tinygemma3)
+        c["merge"] = _kv(r, "clip.vision.projector.scale_factor", 4)
     c["fmt"] = GGML_FMT[tens["v.blk.0.ffn_up.weight"]["type"]]
     if "v.position_embd.weight" in tens:   # learned positions (Qwen2.5-VL has none: rotary only)
         c["pos_n"] = tens["v.position_embd.weight"]["shape"][1]
         if fam != "gemma4v": c["pos_n"] = int(round(math.sqrt(c["pos_n"])))
     if fam == GRANITE:
         return _granite_config(r, c, tens)
+    if fam == GEMMA3:   # one image_size x image_size canvas; mm.input_projection stored [E, out] (llama.cpp transposes it)
+        c.update(tile=_kv(r, "clip.vision.image_size"), out=tens["mm.input_projection.weight"]["shape"][0], deepstack=[],
+                 act="silu" if _kv(r, "clip.use_silu") else "gelu_tanh")
+        side = c["tile"] // c["patch"]
+        if side * side != c.get("pos_n", 0) ** 2 or side % c["merge"] or tens["mm.input_projection.weight"]["shape"][1] != E:
+            raise SystemExit(f"STOP: gemma3 projector layout not supported (image {c['tile']} / patch {c['patch']}, positions {c.get('pos_n')}^2, merge {c['merge']})")
+        c["out_row"] = c["out"]
+        return c
     c["out"] = tens["mm.input_projection.weight" if fam == "gemma4v" else "mm.2.weight"]["shape"][1]
     # Window attention: full attention in every wa_pattern-th layer, the others within window x window patches
     # (Muse-Glimmer: 4 and its position grid, plus the last layer; Qwen2.5-VL: n_wa_pattern and 112 pixels)
@@ -166,7 +177,9 @@ def build(c):
     if fam == GRANITE:
         _granite(p, c, lin, norm, add)
         return p
-    if fam == "gemma4v":
+    if fam == GEMMA3:   # the fixed grid: one learned position per patch, as stored
+        pk2 = p.k(G.pos_tile(E, c["pos_n"] ** 2)); p.launch(pk2, [S("T")], [S("T"), W("v.position_embd.weight"), B("h")])
+    elif fam == "gemma4v":
         pk2 = p.k(G.pos_xy(E, c["pos_n"])); p.launch(pk2, [S("T")], [S("T"), S("gw"), W("v.position_embd.weight"), B("h")])
     elif "v.position_embd.weight" in c["tensors"]:
         pk2 = p.k(G.pos_interp(E, c["pos_n"], order, align_corners=(fam in QWEN_VL)))
@@ -203,7 +216,7 @@ def build(c):
             else:
                 for nm, buf in (("attn_q", "q"), ("attn_k", "k"), ("attn_v", "v")):
                     lin("x", E, E, b + nm + ".weight", buf, "T", bias=b + nm + ".bias")
-                for buf in ("q", "k"):
+                for buf in ("q", "k") if fam != GEMMA3 else ():   # SigLIP (gemma3): learned positions only
                     rk = p.k(G.rope("qwen_vision" if fam in QWEN_VL else "normal_halves", D, NH, E, 0, order)); p.launch(rk, [S("T")], [S("T"), S("gw"), B(buf)])
                 glob = "window" not in c or (i + 1) % c["wa_pattern"] == 0 or (fam == "muse-glimmer" and i == c["layers"] - 1)
                 ak = p.k(attn_full(D, NH, E, 0, 0, 0, scale) if glob else G.attention(D, NH, E, 0, 0, 0, scale, window=c["window"], order=order))
@@ -231,6 +244,12 @@ def build(c):
             raise SystemExit("STOP: gemma4v std_bias/std_scale not implemented yet")
         norm("m_in", "m_in", "M", E, "rms")
         lin("m_in", E, c["out"], "mm.input_projection.weight", "out", "M", clamp_pref="mm.input_projection")
+    elif fam == GEMMA3:   # llama.cpp siglip.cpp: post_ln, k x k average pool (raster), RMSNorm * soft_emb_norm, projection
+        norm("h", "x", "T", E, "ln", "v.post_ln.weight", "v.post_ln.bias")
+        pk3 = p.k(G.avgpool(E, m, 1.0)); p.launch(pk3, [S("M")], [S("M"), S("gw"), S("T"), B("x"), B("m_in")])
+        norm("m_in", "m_in", "M", E, "rmsw", "mm.soft_emb_norm.weight")
+        mk = p.k(G.matmul_kn(E, c["out"], fmt_of(c, "mm.input_projection.weight")))
+        p.launch(mk, [S("M")], [S("M"), B("m_in"), W("mm.input_projection.weight"), B("out")])
     elif fam in QWEN_VL:
         norm("h", "x", "T", E, *nmode("v.post_ln"))
         hid = c["tensors"]["mm.0.weight"]["shape"][1]

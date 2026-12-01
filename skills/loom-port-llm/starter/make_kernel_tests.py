@@ -839,7 +839,11 @@ for _c0 in [c for c in cases if _re.match(r"\s*check\.case public @attention_cha
 # sliding and a non-sliding layer with that layer's real norms and sinks.
 # The decode half's tolerance matches the flash half's atol: scalar.expf<afn> carries ~1e-3 relative error, which sits at the old 1.5e-3
 # for a small output element (Flint pc_part_2 after a new case shifted the random stream: 1.62e-3 against 1.61e-3 allowed).
-def prefill_cont_case(li, p0, t, pad, tag, qscale=1.0):
+# vision.non_causal (gen_flash2.py): the flash kernels take %vis (the last position each token sees). Ordinary cases get it
+# from g_token_vis on text-only inputs (vis = position: the causal references hold); prefill_cont_case(span=(a, b)) marks
+# new tokens a..b-1 as one image's rows (8-word media records) and checks flash2 against the non-causal reference.
+NC = bool((cfg.get("vision") or {}).get("non_causal"))
+def prefill_cont_case(li, p0, t, pad, tag, qscale=1.0, span=None):
     sl = 1 if li in set(cfg.get("sliding_layers", [])) else 0
     rp = 0 if li in set(cfg.get("nope_layers", [])) else 1
     W = cfg.get("sliding_window") or 0
@@ -855,20 +859,28 @@ def prefill_cont_case(li, p0, t, pad, tag, qscale=1.0):
     qr_ = QS(cfg) * qr_   # the kernel scales the stored queries whether or not it rotates
     kf = kr_.astype(np.float16).astype(np.float64); vf = va.astype(np.float16).astype(np.float64)
     live = np.ones(t, bool); live[t - pad:] = False
-    att = np.zeros((t, QH, D))
-    for i in range(t):
-        if not live[i]: continue
-        p = p0 + i; lo = max(0, p - (W - 1)) if (sl and W) else 0
-        for hh in range(QH):
-            kv = hh // (QH // KVH)
-            sc = kf[lo:p + 1, kv] @ qr_[p, hh].astype(np.float64) / np.sqrt(D)
-            mx = max(sc.max(), snk[hh]) if cfg.get("attn_sinks") else sc.max()
-            pr = np.exp(sc - mx); den = pr.sum() + (np.exp(snk[hh] - mx) if cfg.get("attn_sinks") else 0.0)
-            att[i, hh] = (pr @ vf[lo:p + 1, kv]) / den
+    def attend(limit):
+        out = np.zeros((t, QH, D))
+        for i in range(t):
+            if not live[i]: continue
+            p = p0 + i; lo = max(0, p - (W - 1)) if (sl and W) else 0; hi = limit(i, p)
+            for hh in range(QH):
+                kv = hh // (QH // KVH)
+                sc = kf[lo:hi + 1, kv] @ qr_[p, hh].astype(np.float64) / np.sqrt(D)
+                mx = max(sc.max(), snk[hh]) if cfg.get("attn_sinks") else sc.max()
+                pr = np.exp(sc - mx); den = pr.sum() + (np.exp(snk[hh] - mx) if cfg.get("attn_sinks") else 0.0)
+                out[i, hh] = (pr @ vf[lo:hi + 1, kv]) / den
+        return out
+    att = attend(lambda i, p: p)
+    att_nc = attend(lambda i, p: p0 + span[1] - 1 if span[0] <= i < span[1] else p) if span else att
     orig = np.zeros(10 + blocks, np.int32); orig[8] = 40; orig[10:] = np.arange(blocks)
     hinfo = np.zeros((p0, 4), np.int32); hinfo[:, 1] = allpos[:p0]; hinfo[:, 2] = 1
     sinfo = np.zeros((t, 4), np.int32); sinfo[:, 1] = allpos[p0:]; sinfo[:, 2] = live
-    att_f = np.where(flash_covered(sinfo)[:, None, None], att, 0.0)   # flash2 and its partial kernel write the listed tiles only
+    att_f = np.where(flash_covered(sinfo)[:, None, None], att_nc, 0.0)   # flash2 and its partial kernel write the listed tiles only
+    if NC:   # the media records g_token_vis reads: word 1 (feature byte offset) nonzero on the span's rows; metadata word 2 = mixed
+        vids = np.zeros((t, 8), np.int32); vids[:, 0] = 1
+        if span: vids[span[0]:span[1], 1] = 4096
+        save(f"{tag}_vids", vids.reshape(-1)); save(f"{tag}_vmeta", np.array([0, 0, 1 if span else 0, 0], np.int32))
     for nn, a in [("hq", qa[:p0].reshape(p0, -1)), ("hk", ka[:p0].reshape(p0, -1)), ("hv", va[:p0].reshape(p0, -1)), ("hinfo", hinfo),
                   ("sq", qa[p0:].reshape(t, -1)), ("sk", ka[p0:].reshape(t, -1)), ("sv", va[p0:].reshape(t, -1)), ("sinfo", sinfo),
                   ("orig", orig), ("qn", qn_.astype(np.float32)), ("kn", kn_.astype(np.float32)), ("sinks", snk), ("o", att.reshape(t, -1).astype(np.float32)), ("of", att_f.reshape(t, -1).astype(np.float32)),
@@ -878,6 +890,9 @@ def prefill_cont_case(li, p0, t, pad, tag, qscale=1.0):
     print(f"{tag}: layer {li} sliding={sl} rope={rp} p0={p0} t={t} pad={pad} |o| max {np.abs(att).max():.4f} mean {np.abs(att).mean():.5f}")
     QD = QH * D; KD = KVH * D; AR = f"tensor<{2 * ctx * KD}xf16>"; OT = f"tensor<{t}x{QD}xf32>"
     S = 64; S16 = 16
+    VIS = (f'  %vids = check.file.read.npy path("{tag}_vids.npy") : tensor<{t * 8}xi32>\n  %vmeta = check.file.read.npy path("{tag}_vmeta.npy") : tensor<4xi32>\n'
+           f"  %vis = check.generate.fill value(0) : tensor<{t}xi32>\n"
+           f"  kernel.launch @g_token_vis[%st](%st, %vids, %vmeta, %sinfo, %vis) : [index](index, tensor<{t * 8}xi32>, tensor<4xi32>, tensor<{t}x4xi32>, tensor<{t}xi32>)\n") if NC else ""
     gt = f"tensor<{QH}xf32>" if cfg.get("attn_sinks") else OT
     # a gated model's flash2 and combine kernels scale the output by the gate: pass a saturated one so the numpy reference (ungated) holds
     # (the query used to stand in for it, which scaled every element by sigmoid(q): LFM3-1.7B pc_gqa, expected -0.038 vs -0.027)
@@ -918,7 +933,7 @@ def prefill_cont_case(li, p0, t, pad, tag, qscale=1.0):
   %pml = check.generate.fill value(0.0) : tensor<{t * QH * S * 2}xf32>
   %o_pre = check.generate.fill value(0.0) : {OT}
 {f"  %pcgate = check.generate.fill value({gate_fill}) : {OT}" + chr(10) if cfg.get("attn_gate") and not cfg.get("attn_sinks") else ""}  %o_dec = check.generate.fill value(0.0) : {OT}
-{ZB_DECL}{st(p0, "h")}{st(t, "s")}{list_launch("%st", t, "%sinfo")}  kernel.launch @g_attention_flash2[%st](%st, %layer, %sliding, %ctx, %pool, %sq, {gv}, %sinfo, %tiles, %orig, %arena, %o_pre) : [index](index, index, i32, index, index, {OT}, {gt}, tensor<{t}x4xi32>, tensor<{t}xi32>, tensor<{10 + blocks}xi32>, {AR}, {OT})
+{ZB_DECL}{st(p0, "h")}{st(t, "s")}{list_launch("%st", t, "%sinfo")}{VIS}  kernel.launch @g_attention_flash2[%st](%st, %layer, %sliding, %ctx, %pool, %sq, {gv}, %sinfo, %tiles, %orig, %arena, %o_pre{", %vis" if NC else ""}) : [index](index, index, i32, index, index, {OT}, {gt}, tensor<{t}x4xi32>, tensor<{t}xi32>, tensor<{10 + blocks}xi32>, {AR}, {OT}{f", tensor<{t}xi32>" if NC else ""})
   kernel.launch @g_attention_split[%st](%st, %layer, %sliding, %ctx, %pool, %sq, %sinfo, %orig, %arena, %pacc, %pml) : [index](index, index, i32, index, index, {OT}, tensor<{t}x4xi32>, tensor<{10 + blocks}xi32>, {AR}, tensor<{t * QH * S * D}xf32>, tensor<{t * QH * S * 2}xf32>)
   kernel.launch @g_attention_combine[%st](%st, %sliding, %sinfo, %pacc, %pml, {gv}, %o_dec) : [index](index, i32, tensor<{t}x4xi32>, tensor<{t * QH * S * D}xf32>, tensor<{t * QH * S * 2}xf32>, {gt}, {OT})
   check.expect.close actual(%o_dec) expected(%eo) atol(2.5e-3) rtol(3.0e-3) nan(different) : {OT}
@@ -944,6 +959,11 @@ if cfg.get("attn_sinks") and os.environ.get("PREFILL_CONT", "1") != "0":
         prefill_cont_case(_li, _p0, 48, 7, f"pc_part_{_li}")     # last tile partly padding: listed fallback
         prefill_cont_case(_li, _p0, 48, 0, f"pc_small_{_li}", 0.1)  # small scores: the sink dominates the softmax
         prefill_cont_case(_li, 64, 64, 60, f"pc_reuse_{_li}")    # a reused 64-token prefix, 4 new tokens in a 64-row epoch
+if NC:   # positions 40..103 (partial tile, 3 whole tiles, partial tile); image rows at 50..89: their keys run past their tiles
+    _sl = cfg.get("sliding_layers") or []
+    _gl = [i for i in range(cfg["layers"]) if i not in set(_sl) and i not in set(cfg.get("recurrent_layers", []))]
+    for _li in ([_sl[0]] if _sl else []) + _gl[:1]:
+        prefill_cont_case(_li, 40, 64, 0, f"pc_noncausal_{_li}", span=(10, 50))
 # 3d. long-context decode over verification spans (gen_llm.py seg_attention: drafting builds, head_dim 64/128, at
 # most 2 KV heads): one decode epoch of three sequences, KV written straight into a paged pool (each row its own
 # pages). Row 0's 8-token span crosses SEG_MIN (the first tokens stay on g_attention_split, then a span, then tokens
@@ -4011,6 +4031,18 @@ for h in sorted(set(cfg.get("layer_heads") or []) - {QH}):
                    env=dict(os.environ, KTEST_HEADS_SFX=f"_h{h}", GEMM_TESTS="0", DRAFTER_TESTS="0", MOE_TESTS="0"))
     cases.append(open(os.path.join(out, f"cases_h{h}.loom-test")).read())
     os.remove(hc); os.remove(os.path.join(out, f"cases_h{h}.loom-test"))
+if NC:
+    _vn = [0]
+    def _with_vis(m):
+        ind, kern, grid, args, gtypes, types = m.groups(); a = args.split(", "); ty = types.split(", ")
+        if len(a) != 12:   # already has %vis (prefill_cont_case)
+            return m.group(0)
+        n = re.match(r"tensor<(\d+)x4xi32>", ty[7]).group(1); k = _vn[0]; _vn[0] += 1
+        return (f"{ind}%vz_ids{k} = check.generate.fill value(0) : tensor<{n}xi32>\n{ind}%vz_meta{k} = check.generate.fill value(0) : tensor<4xi32>\n"
+                f"{ind}%vz_vis{k} = check.generate.fill value(0) : tensor<{n}xi32>\n"
+                f"{ind}kernel.launch @g_token_vis[{a[0]}]({a[0]}, %vz_ids{k}, %vz_meta{k}, {a[7]}, %vz_vis{k}) : [index](index, tensor<{n}xi32>, tensor<4xi32>, {ty[7]}, tensor<{n}xi32>)\n"
+                f"{ind}kernel.launch @{kern}[{grid}]({args}, %vz_vis{k}) : [{gtypes}]({types}, tensor<{n}xi32>)")
+    cases = [re.sub(r"^( *)kernel\.launch @(g_attention_flash2(?:_partial)?(?:_h\d+)?)\[(.*?)\]\((.*?)\) : \[(.*?)\]\((.*)\)$", _with_vis, c, flags=re.M) for c in cases]
 # hrx-loom 0.1.0: float comparison is check.expect.approximate with the actual and expected types.
 text = re.sub(r"check\.expect\.close (actual\(.*\)) : (.*)$", r"check.expect.approximate \1 : \2, \2", "\n".join(cases), flags=re.M)
 open(os.path.join(out, f"cases{KS}.loom-test"), "w", newline="\n").write(text)

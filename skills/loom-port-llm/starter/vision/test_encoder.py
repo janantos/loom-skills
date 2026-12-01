@@ -18,6 +18,13 @@ d = os.environ.get("VISION_TEST_DIR", os.path.join(__import__("tempfile").gettem
 rng = np.random.default_rng(5)
 # smooth synthetic image (u8)
 yy, xx = np.mgrid[0:H, 0:Wd]; img = np.stack([(127 + 120 * np.sin(xx / 7.0)), (127 + 120 * np.cos(yy / 5.0)), ((xx + yy) % 256)], -1).astype(np.uint8)
+if os.environ.get("ENCODER_IMAGE"):   # a real image file instead of the synthetic one (H W: its size after the family's preprocessing)
+    from PIL import Image
+    img = np.array(Image.open(os.environ["ENCODER_IMAGE"]).convert("RGB"))
+    if c["family"] == EN.GEMMA3:   # letterboxed into the fixed size (preprocess.letterbox: llama.cpp PAD_CEIL)
+        import preprocess as PP
+        img = PP.letterbox(img, c["tile"])
+    H, Wd = img.shape[:2]
 if ANY:
     import preprocess as PP
     geo = PP.anyres_geometry(Wd, H, c["pinpoints"], c["tile"], c["out_side"]); img = PP.anyres_preprocess(img, c["pinpoints"], c["tile"]); H, Wd = img.shape[:2]
@@ -52,7 +59,7 @@ W_, KV = st_load.load([path], vis) if ST else R.load(path)
 if ANY:
     ref = R.granite4_vision(W_, KV, pre, grid=geo["grid"], unpad=geo["unpad"]).astype(np.float32)
 else:
-    ref = {"gemma4v": R.gemma4v, "muse-glimmer": R.muse_glimmer}.get(c["family"], R.qwen_vl)(W_, KV, pre).astype(np.float32)
+    ref = {"gemma4v": R.gemma4v, "muse-glimmer": R.muse_glimmer, "gemma3": R.gemma3}.get(c["family"], R.qwen_vl)(W_, KV, pre).astype(np.float32)
 np.save(os.path.join(d, "ref.npy"), ref)
 atol = float(sys.argv[4]) if len(sys.argv) > 4 else 0.05
 RTOL = sys.argv[5] if len(sys.argv) > 5 else "5.0e-2"

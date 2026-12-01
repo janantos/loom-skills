@@ -72,6 +72,16 @@ def preprocess(img_u8, family, patch):
     F = FAMILY[family]; w, h = target_size(img_u8.shape[1], img_u8.shape[0], patch, F["merge"], *F["tokens"], F["half_even"])
     return resize(img_u8, w, h, F["filt"]).astype(np.float32) / 255.0
 
+def letterbox(img_u8, S, filt="bilinear"):
+    """gemma3 (llama.cpp mtmd_image_preprocessor_fixed_size): uint8 [H, W, 3] -> uint8 [S, S, 3], the image resized with its
+    aspect kept (PAD_CEIL content size) and centred on black; unchanged when it already is S x S."""
+    h, w = img_u8.shape[:2]
+    if (w, h) == (S, S):
+        return img_u8
+    cw, ch = pad_ceil_size(w, h, S, S); out = np.zeros((S, S, 3), np.uint8)
+    out[(S - ch) // 2:(S - ch) // 2 + ch, (S - cw) // 2:(S - cw) // 2 + cw] = resize(img_u8, cw, ch, filt)
+    return out
+
 # ---- llava-next "anyres" (granite4_vision): an overview tile plus a grid of tiles (llama.cpp mtmd_image_preprocessor_granite) ----
 def anyres_grid(w, h, pinpoints):
     """select_best_resolution (llava_uhd, F32 scale): the candidate (W, H) keeping the most source pixels, then the least padding."""

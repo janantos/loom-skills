@@ -1966,6 +1966,51 @@ def pos_tile(E, n):
 }
 ''', NAME=name, E=E, N=n, MAXROWS=MAXROWS)
 
+def matmul_kn(K, N, fmt):
+    """y[r, n] = sum_k x[r, k] * w[k, n] for a weight stored [K, N] (N contiguous): gemma3's mm.input_projection, which the
+    GGUF keeps as the HF [in, out] matrix (llama.cpp multiplies by its transpose). One lane per output column, so a
+    workgroup's weight loads are contiguous; f32 accumulation. The projector runs once per image on few rows (256)."""
+    name = f"v_matmul_kn_{K}_{N}_{fmt}"
+    return name, T('''kernel.def export("$NAME") @$NAME(%rows: index) {
+  %c1 = index.constant 1 : index
+  %c256 = index.constant 256 : index
+  %cg = index.constant $CG : index
+  kernel.launch.config workgroups(%rows, %cg, %c1) workgroup_size(%c256, %c1, %c1) : index
+} launch(%rows_arg: index, %x: buffer, %w: buffer, %y: buffer) {
+  %rows = index.assume %rows_arg [range(%rows_arg, 1, $MAXROWS)] : index
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c256 = index.constant 256 : index
+  %cK = index.constant $K : index
+  %cN = index.constant $N : index
+  %row_id = kernel.workgroup.id<x> : index
+  %row = index.assume %row_id [lt(%row_id, %rows)] : index
+  %cg = kernel.workgroup.id<y> : index
+  %lid = kernel.workitem.id<x> : index
+  %n = index.madd %cg, %c256, %lid : index
+  %live = index.cmp ult, %n, %cN : index
+  scf.if %live {
+    %bn = index.assume %n [lt(%n, %cN)] : index
+    %zero = index.constant 0 : offset
+    %zf = scalar.constant 0.0 : f32
+    %xv = buffer.view %x[%zero] : buffer -> view<[%rows]x$Kxf32>
+    %wv = buffer.view %w[%zero] : buffer -> view<$Kx$Nx$FMT>
+    %yv = buffer.view %y[%zero] : buffer -> view<[%rows]x$Nxf32>
+    %acc = scf.for %k = [%c0 to %cK step %c1](%a = %zf : f32) -> (f32) {
+      %bk = index.assume %k [lt(%k, %cK)] : index
+      %xk = view.load %xv[%row, %bk] : view<[%rows]x$Kxf32> -> f32
+$WLOAD
+      %na = scalar.fmaf %xk, %wk, %a : f32
+      scf.yield %na : f32
+    }
+    view.store %acc, %yv[%row, %bn] : f32, view<[%rows]x$Nxf32>
+  }
+  kernel.return
+}
+''', NAME=name, K=K, N=N, CG=-(-N // 256), FMT=fmt, MAXROWS=MAXROWS,
+         WLOAD=("      %wk = view.load %wv[%bk, %bn] : view<$Kx$Nxf32> -> f32".replace("$K", str(K)).replace("$N", str(N)) if fmt == "f32" else
+                f"      %wk_h = view.load %wv[%bk, %bn] : view<{K}x{N}x{fmt}> -> {fmt}\n      %wk = scalar.extf %wk_h : {fmt} to f32"))
+
 def qf_gather(E, side, win, mode):
     """Rows of side x side raster grids (one per tile) -> window order of the grid after a 2x downsample, plus a per-position
     table: y[(tile, w, p)] = sample(x, tile, y, x) + tab[p], window w of win x win positions p. mode "copy" (no downsample:
@@ -2100,6 +2145,68 @@ def place_perm(N, NT, off, side, win):
   kernel.return
 }
 ''', NAME=name, N=N, NT=NT, OFF=off, AREA=side * side, SIDE=side, WW=win * win, WIN=win, NW=side // win, MAXROWS=MAXROWS)
+
+def letterbox(S):
+    """u8 RGB canvas [S, S, 3]: the resized content (cw x ch, rows of cw * 3 bytes in %rf) at (offx, offy), black elsewhere
+    (llama.cpp img_tool::resize PAD_CEIL: fill with the pad color, composite the resized image at the integer-centred
+    offset). gemma3's fixed-size preprocessing."""
+    name = f"v_letterbox_{S}"
+    return name, T('''kernel.def export("$NAME") @$NAME(%n: index) {
+  %c1 = index.constant 1 : index
+  %c256 = index.constant 256 : index
+  %c255 = index.constant 255 : index
+  %n_up = index.add %n, %c255 : index
+  %groups = index.div %n_up, %c256 : index
+  kernel.launch.config workgroups(%groups, %c1, %c1) workgroup_size(%c256, %c1, %c1) : index
+} launch(%n_arg: index, %cw_arg: index, %ch_arg: index, %offx_arg: index, %offy_arg: index, %rf: buffer, %pix: buffer) {
+  %n = index.assume %n_arg [range(%n_arg, 1, 268435456)] : index
+  %cw = index.assume %cw_arg [range(%cw_arg, 1, 65536)] : index
+  %ch = index.assume %ch_arg [range(%ch_arg, 1, 65536)] : index
+  %offx = index.assume %offx_arg [range(%offx_arg, 0, 65536)] : index
+  %offy = index.assume %offy_arg [range(%offy_arg, 0, 65536)] : index
+  %c256 = index.constant 256 : index
+  %gid = kernel.workgroup.id<x> : index
+  %lid = kernel.workitem.id<x> : index
+  %i = index.madd %gid, %c256, %lid : index
+  %live = index.cmp ult, %i, %n : index
+  scf.if %live {
+    %bi = index.assume %i [lt(%i, %n)] : index
+    %zero = index.constant 0 : offset
+    %c3 = index.constant 3 : index
+    %cS = index.constant $S : index
+    %big = index.constant 268435456 : index
+    %px = index.div %bi, %c3 : index
+    %cc = index.rem %bi, %c3 : index
+    %yy = index.div %px, %cS : index
+    %xx = index.rem %px, %cS : index
+    %x_lo = index.cmp uge, %xx, %offx : index
+    %y_lo = index.cmp uge, %yy, %offy : index
+    %xend = index.add %offx, %cw : index
+    %yend = index.add %offy, %ch : index
+    %x_hi = index.cmp ult, %xx, %xend : index
+    %y_hi = index.cmp ult, %yy, %yend : index
+    %in_x = scalar.andi %x_lo, %x_hi : i1
+    %in_y = scalar.andi %y_lo, %y_hi : i1
+    %inside = scalar.andi %in_x, %in_y : i1
+    %z8 = scalar.constant 0 : i8
+    %v = scf.if %inside -> (i8) {
+      %ry = index.sub %yy, %offy : index
+      %rx = index.sub %xx, %offx : index
+      %r0 = index.madd %ry, %cw, %rx : index
+      %r1 = index.madd %r0, %c3, %cc : index
+      %rb = index.assume %r1 [lt(%r1, %big)] : index
+      %rfv = buffer.view %rf[%zero] : buffer -> view<[%big]xi8>
+      %a = view.load %rfv[%rb] : view<[%big]xi8> -> i8
+      scf.yield %a : i8
+    } else {
+      scf.yield %z8 : i8
+    }
+    %pv = buffer.view %pix[%zero] : buffer -> view<[%n]xi8>
+    view.store %v, %pv[%bi] : i8, view<[%n]xi8>
+  }
+  kernel.return
+}
+''', NAME=name, S=S)
 
 def tile_stack(S):
     """Stacked u8 RGB tiles [tiles * S, S, 3]: tile 0 = the overview (S x S), tile 1 + ty * gx + tx = that S x S block of the
