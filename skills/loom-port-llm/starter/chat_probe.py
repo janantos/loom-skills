@@ -95,6 +95,35 @@ class Template:
                              bos_token=self.bos, eos_token=self.eos, **kw)
 
 
+# Templates whose user turn is not a string but one typed item with language codes (TranslateGemma: content = [{type,
+# source_lang_code, target_lang_code, text | image}]): the chat block cannot express them, so a client sends the turn the
+# template renders as plain text. structured_examples records that rendering for a sample request (the card's example).
+STRUCTURED_SAMPLE = {"source_lang_code": "en", "target_lang_code": "cs", "text": "Hello, how are you today?"}
+
+
+def structured_examples(template_text, bos=""):
+    """{"fields", "text_prompt", "image_prompt"} for a template whose user content must be one item with
+    source_lang_code / target_lang_code (rendered with the generation prompt), else None."""
+    t = Template(template_text, bos)
+    item = {"type": "text", **STRUCTURED_SAMPLE}
+    try:
+        t.render([{"role": "user", "content": "probe"}], gen=True)
+        return None   # plain string content works: an ordinary template
+    except (ProbeError, jinja2.TemplateError, TypeError, KeyError, AttributeError):
+        pass
+    try:
+        text_prompt = t.render([{"role": "user", "content": [item]}], gen=True)
+    except (ProbeError, jinja2.TemplateError, TypeError, KeyError, AttributeError):
+        return None
+    out = {"fields": {k: v for k, v in STRUCTURED_SAMPLE.items() if k != "text"}, "sample_text": STRUCTURED_SAMPLE["text"],
+           "text_prompt": text_prompt}
+    try:
+        out["image_prompt"] = t.render([{"role": "user", "content": [dict(item, type="image", text=None, image="")]}], gen=True)
+    except (ProbeError, jinja2.TemplateError, TypeError, KeyError, AttributeError):
+        pass
+    return out
+
+
 def calls_msg(content, calls, reasoning=None):
     m = {"role": "assistant", "content": content,
          "tool_calls": [{"id": f"call_{i}", "type": "function", "function": c} for i, c in enumerate(calls)]}

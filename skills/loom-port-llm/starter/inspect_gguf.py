@@ -396,6 +396,11 @@ if template:
             print("WARNING: the derived chat block does not reproduce the template (FAIL above); fix it by hand")
     except (chat_probe.ProbeError, ValueError, KeyError) as e:
         print("WARNING: chat template not derivable automatically:", e)
+        ex = chat_probe.structured_examples(template, bos_text)
+        if ex:   # TranslateGemma-style typed user content: record the rendered sample turns (render_card's request example)
+            cfg["chat_examples"] = ex
+            print(f"chat: the template takes structured user content ({', '.join(ex['fields'])}); clients send its rendering as "
+                  "plain text (cfg chat_examples)")
 fmts = sorted({v["type"] for k, v in tensors.items() if k.endswith(".weight") and len(v["shape"]) == 2})
 print(f"{cfg['name']}: arch={arch} L={L} H={H} heads={heads}/{cfg['kv_heads']} d={head_dim} ffn={cfg['ffn']} vocab={vocab} formats={fmts}")
 unsupported = [f for f in fmts if f not in formats.DECODES]   # what gen_llm.py decodes (formats.py)

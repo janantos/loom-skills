@@ -561,8 +561,47 @@ def serve_command(info, facts, feats, gpu, output, bare=False):
 
 
 
-def chat_request(model, feats):
+def structured_requests(model, feats, cfg):
+    """Requests for a template whose user turn is one typed item with language codes (llm_config.json "chat_examples",
+    inspect_gguf.py: TranslateGemma): the chat block cannot express that item, so the request carries the turn the
+    template renders for it as plain text: the sample rendering without the chat block's framing. An image request
+    (with image input) sends the image prompt's text, the image taking the place of the template's image marker.
+    None when the recorded renderings do not carry the chat block's framing."""
+    ex, chat = cfg.get("chat_examples") or {}, cfg.get("chat") or {}
+    head = (chat.get("bos") or "") + (chat.get("user_prefix") or "")
+    tail = (chat.get("suffix") or "") + (chat.get("generation_prompt") or "")
+    def turn(rendered):
+        if not (rendered and head and rendered.startswith(head) and rendered.endswith(tail)):
+            return None
+        return rendered[len(head):len(rendered) - len(tail)]
+    text = turn(ex.get("text_prompt"))
+    if text is None:
+        return None
+    mid = model["model"]["id"]
+    f = ex.get("fields") or {}
+    pair = f"`{f.get('source_lang_code', '?')}` to `{f.get('target_lang_code', '?')}`"
+    body = {"model": mid, "messages": [{"role": "user", "content": text}]}
+    L = [f"In another terminal. This model's chat template takes structured user content ({', '.join(f'`{k}`' for k in f)}, "
+         f"`text` or `image`), which the OpenAI-style API does not carry: send the turn the template renders as plain text, here "
+         f"{pair} (change the languages and the text after the blank lines):", "",
+         "```bash", "curl http://127.0.0.1:8080/v1/chat/completions \\", "  -H 'Content-Type: application/json' \\",
+         f"  -d {shlex.quote(json.dumps(body, ensure_ascii=False))}", "```", ""]
+    marker = (cfg.get("vision") or {}).get("img_begin") or ""
+    image = turn(ex.get("image_prompt"))
+    if (feats.get("image_input") or {}).get("status") == "yes" and image is not None and marker and image.endswith(marker):
+        img = {"model": mid, "messages": [{"role": "user", "content": [{"type": "text", "text": image[:-len(marker)]},
+                                                                      {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64,@IMG@"}}]}]}
+        L += ["Text in an image (the image part takes the place of the template's image marker):", "", "```bash",
+              "IMG=$(base64 -w0 photo.jpg)", "curl http://127.0.0.1:8080/v1/chat/completions \\",
+              "  -H 'Content-Type: application/json' -d @- <<EOF", json.dumps(img, ensure_ascii=False).replace("@IMG@", "$IMG"), "EOF", "```", ""]
+    return L
+
+
+def chat_request(model, feats, cfg=None):
     """A copyable request using model.json's exact selector and supported reasoning controls."""
+    structured = structured_requests(model, feats, cfg or {})
+    if structured:
+        return structured
     body = {"model": model["model"]["id"], "messages": [{"role": "user", "content": "Hello"}]}
     thinking = feats.get("thinking") or {}
     effort = feats.get("reasoning_effort") or {}
@@ -898,7 +937,8 @@ def render(d):
             return None
         return ("On a stock host (8 MiB memlock) start loom-serve as `systemd-run --user --pty --same-dir -p SystemCallFilter=~io_uring_setup "
                 "-p SystemCallErrorNumber=ENOSYS loom-serve ...` (no root; IREE falls back to its POSIX proactor), or raise `ulimit -l`.")
-    request = chat_request(load_package(d)["model"], feats) if kind == "chat" else []
+    _pk = load_package(d)
+    request = chat_request(_pk["model"], feats, _pk["cfg"]) if kind == "chat" else []
     if len(serving) == 1:
         L += ["## Quick start", "", "```bash", *install, fetch_for(serving[0]), serve_command(info, facts, feats, serving[0], output, bare), "```", ""]
         L += quickstart_flag_notes(fetch_for(serving[0]), serve_command(info, facts, feats, serving[0], output, bare)) + [""]
